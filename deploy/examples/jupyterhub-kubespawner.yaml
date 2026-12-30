@@ -1,0 +1,33 @@
+# JupyterHub: 4 to 8 researchers share one GPU, each with their own GPU memory limit.
+#
+# 1. Install open-vgpu with 8 slices per GPU:
+#      helm install open-vgpu oci://ghcr.io/nodus-compute/charts/open-vgpu \
+#        --version 0.4.0 --namespace kube-system --set slicesPerGPU=8
+# 2. Install JupyterHub with this file:
+#      helm repo add jupyterhub https://hub.jupyter.org/helm-chart/
+#      helm upgrade --install jhub jupyterhub/jupyterhub \
+#        --namespace jhub --create-namespace -f jupyterhub-kubespawner.yaml
+#
+# One slice is (GPU memory - 1 GiB) / 8:
+#   80 GiB A100 or H100: about 10 GiB
+#   48 GiB RTX 6000:     about 6 GiB
+# So one GPU fits 8 small notebooks or 4 large ones. The next one waits for a free slice.
+#
+# The limit stops one notebook from using up the whole GPU by mistake. It does not limit
+# GPU compute, and a user can turn it off, so only share a GPU with people you trust.
+singleuser:
+  image:
+    name: quay.io/jupyter/pytorch-notebook
+    tag: cuda12-latest
+  profileList:
+    - display_name: "Small GPU (1 slice)"
+      slug: gpu-small
+      default: true
+      kubespawner_override:
+        extra_resource_limits:
+          open-vgpu.ai/gpu: "1"
+    - display_name: "Large GPU (2 slices)"
+      slug: gpu-large
+      kubespawner_override:
+        extra_resource_limits:
+          open-vgpu.ai/gpu: "2"
