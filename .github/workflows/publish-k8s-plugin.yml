@@ -16,11 +16,18 @@ permissions:
   contents: read
   packages: write
 
+concurrency:
+  group: publish-k8s-plugin-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
 jobs:
   build-and-push:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.NODUS_CI_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON(vars.NODUS_CI_RUNNER) || 'ubuntu-24.04' }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -50,17 +57,29 @@ jobs:
           file: integrations/k8s-device-plugin/Dockerfile
           push: true
           tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Cache Helm binary for OCI chart publishing
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/open-vgpu-helm-oci
+          key: helm-linux-amd64-v3.19.0
       - name: Package & push OCI Helm Chart to ghcr.io/nodus-compute/charts/open-vgpu
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          BIN_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/helm.XXXXXX")"
-          curl -fsSL "https://get.helm.sh/helm-v3.19.0-linux-amd64.tar.gz" | tar -xz -C "$BIN_DIR" --strip-components=1 linux-amd64/helm
+          BIN_DIR="$HOME/.cache/open-vgpu-helm-oci"
+          mkdir -p "$BIN_DIR"
+          if [ ! -x "$BIN_DIR/helm" ]; then
+            curl -fsSL "https://get.helm.sh/helm-v3.19.0-linux-amd64.tar.gz" | tar -xz -C "$BIN_DIR" --strip-components=1 linux-amd64/helm
+          fi
           printf '%s' "$GH_TOKEN" | "$BIN_DIR/helm" registry login ghcr.io --username "${{ github.actor }}" --password-stdin
           mkdir -p dist-charts
           "$BIN_DIR/helm" package charts/open-vgpu -d dist-charts
-          for tgz in dist-charts/open-vgpu-*.tgz; do
+          for tgz in dist-charts/open-vgpu-*.tgz
+          do
             "$BIN_DIR/helm" push "$tgz" oci://ghcr.io/nodus-compute/charts
           done

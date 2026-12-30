@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import importlib.util
+import re
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -69,6 +71,74 @@ class TestRepoGovernanceAndCLA(unittest.TestCase):
         for job_name in ("scope:", "test:", "test-k8s-go:", "test-rust:", "lint-helm:", "test-web:"):
             self.assertIn(job_name, ci_wf)
         self.assertIn("wrangler@4 deploy --dry-run", ci_wf)
+        self.assertIn("cache-dependency-path: integrations/k8s-device-plugin/go.sum", ci_wf)
+
+        fork_safe_runner = (
+            "vars.NODUS_CI_RUNNER != '' && "
+            "(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)"
+        )
+        self.assertEqual(
+            ci_wf.count(fork_safe_runner),
+            7,
+            "every CI job must enforce the fork-safe vars.NODUS_CI_RUNNER guard",
+        )
+
+        ci_ok_section = ci_wf.split("  ci-ok:\n", 1)[1]
+        for expect_expr in (
+            "needs.scope.outputs.expect_test",
+            "needs.scope.outputs.expect_go",
+            "needs.scope.outputs.expect_rust",
+            "needs.scope.outputs.expect_helm",
+            "needs.scope.outputs.expect_web",
+        ):
+            self.assertIn(expect_expr, ci_ok_section)
+
+        m_gate = re.search(r"run:\s*\|\n((?: {10}.*\n?)+)", ci_ok_section)
+        self.assertIsNotNone(m_gate, "could not locate ci-ok bash gate script")
+        raw_gate = "\n".join(line[10:] for line in m_gate.group(1).splitlines())  # type: ignore[union-attr]
+
+        def render_gate(
+            scope_res: str = "success",
+            results: dict[str, tuple[str, str]] | None = None,
+        ) -> subprocess.CompletedProcess[str]:
+            mapping = {
+                "${{ needs.scope.result }}": scope_res,
+            }
+            defaults = {
+                "test": ("success", "expect_test", "true"),
+                "test-k8s-go": ("skipped", "expect_go", "false"),
+                "test-rust": ("skipped", "expect_rust", "false"),
+                "lint-helm": ("success", "expect_helm", "true"),
+                "test-web": ("skipped", "expect_web", "false"),
+            }
+            overrides = results or {}
+            for job, (def_res, flag_name, def_flag) in defaults.items():
+                act_res, exp_flag = overrides.get(job, (def_res, def_flag))
+                mapping[f"${{{{ needs.{job}.result }}}}"] = act_res
+                mapping[f"${{{{ needs.scope.outputs.{flag_name} }}}}"] = exp_flag
+            rendered = raw_gate
+            for k, v in mapping.items():
+                rendered = rendered.replace(k, v)
+            return subprocess.run(["bash", "-c", rendered], capture_output=True, text=True)
+
+        # Exact match passes when expected jobs succeed and unaffected jobs skip cleanly
+        res_ok = render_gate()
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+
+        # Fail-closed when an expected job skips, fails, or cancels
+        for bad_state in ("skipped", "failure", "cancelled", ""):
+            res_skip = render_gate(results={"test": (bad_state, "true")})
+            self.assertNotEqual(res_skip.returncode, 0, f"ci-ok must fail closed when expected job is {bad_state!r}")
+
+        # Fail-closed when an unexpected job fails or runs out of contract, or when scope fails or emits empty flag
+        self.assertNotEqual(render_gate(results={"test-k8s-go": ("failure", "false")}).returncode, 0)
+        self.assertNotEqual(render_gate(results={"test-k8s-go": ("skipped", "")}).returncode, 0)
+        self.assertNotEqual(render_gate(scope_res="failure").returncode, 0)
+
+        publish_wf = (ROOT / ".github" / "workflows" / "publish-k8s-plugin.yml").read_text(encoding="utf-8")
+        self.assertIn(fork_safe_runner, publish_wf)
+        self.assertIn("cache-from: type=gha", publish_wf)
+        self.assertIn("cache-to: type=gha,mode=max", publish_wf)
 
         webhook_tpl = (ROOT / "charts" / "open-vgpu" / "templates" / "webhook.yaml").read_text(encoding="utf-8")
         self.assertIn(

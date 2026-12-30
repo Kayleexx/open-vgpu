@@ -5,35 +5,65 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: open-vgpu-ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   scope:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.NODUS_CI_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON(vars.NODUS_CI_RUNNER) || 'ubuntu-24.04' }}
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      tests: ${{ steps.plan.outputs.tests }}
+      expect_test: ${{ steps.plan.outputs.expect_test }}
+      expect_shim: ${{ steps.plan.outputs.expect_shim }}
+      expect_packaging: ${{ steps.plan.outputs.expect_packaging }}
+      expect_go: ${{ steps.plan.outputs.expect_go }}
+      expect_rust: ${{ steps.plan.outputs.expect_rust }}
+      expect_helm: ${{ steps.plan.outputs.expect_helm }}
+      expect_web: ${{ steps.plan.outputs.expect_web }}
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          persist-credentials: false
       - name: Verify Open-Core Model A boundary & Apache-2.0 invariants
         run: python3 tools/check_opencore_boundary.py
+      - name: Compute surgical verification plan
+        id: plan
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            python3 tools/affected_tests.py --full --github-output "$GITHUB_OUTPUT"
+          else
+            git rev-parse --verify "refs/remotes/origin/${{ github.base_ref }}" >/dev/null 2>&1 || \
+              git fetch --no-tags origin "${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
+            python3 tools/affected_tests.py --base "origin/${{ github.base_ref }}" --github-output "$GITHUB_OUTPUT"
+          fi
 
   test:
     needs: scope
-    runs-on: ubuntu-24.04
+    if: needs.scope.outputs.expect_test == 'true'
+    runs-on: ${{ (vars.NODUS_CI_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON(vars.NODUS_CI_RUNNER) || 'ubuntu-24.04' }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Build libopenvgpu.so (zero CUDA headers)
+        if: needs.scope.outputs.expect_shim == 'true' || needs.scope.outputs.mode == 'full'
         run: sh shim/build.sh shim/build
       - name: Run C11 shim ASan + UBSan limit & security hardening tests
+        if: needs.scope.outputs.expect_shim == 'true' || needs.scope.outputs.mode == 'full'
         run: |
           mkdir -p shim/build-asan
           gcc -std=gnu11 -O1 -g -fPIC -shared -fvisibility=hidden -Wall -Wextra -Wno-unused-parameter -Werror \
@@ -49,21 +79,36 @@ jobs:
           ./shim/build-asan/test_security_hardening shim/build-asan/libopenvgpu.so
           ./shim/build-asan/test_security_hardening shim/build/libopenvgpu.so
           rm -rf shim/build-asan
-      - name: Run full Python & governance test suite
-        run: PYTHONPATH=src python3 -m unittest discover -s tests -v
+      - name: Run parallel Python & governance test suite (${{ needs.scope.outputs.mode }})
+        run: |
+          set -euo pipefail
+          if [ -f tools/parallel_unittest.py ]; then
+            python3 tools/parallel_unittest.py ${{ needs.scope.outputs.tests }}
+          elif [ "${{ needs.scope.outputs.tests }}" = "discover" ] || [ -z "${{ needs.scope.outputs.tests }}" ]; then
+            PYTHONPATH=src python3 -m unittest discover -s tests -v
+          else
+            PYTHONPATH=src python3 -m unittest -v ${{ needs.scope.outputs.tests }}
+          fi
       - name: Verify deterministic wheel & sdist packaging
+        if: needs.scope.outputs.expect_packaging == 'true' || needs.scope.outputs.mode == 'full'
         run: |
           mkdir -p dist
           python3 -c "import build_backend; print(build_backend.build_wheel('dist')); print(build_backend.build_sdist('dist'))"
 
   test-k8s-go:
     needs: scope
-    runs-on: ubuntu-24.04
+    if: needs.scope.outputs.expect_go == 'true'
+    runs-on: ${{ (vars.NODUS_CI_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON(vars.NODUS_CI_RUNNER) || 'ubuntu-24.04' }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version-file: integrations/k8s-device-plugin/go.mod
+          cache: true
+          cache-dependency-path: integrations/k8s-device-plugin/go.sum
       - name: Build & test Kubernetes Device Plugin (Go)
         working-directory: integrations/k8s-device-plugin
         run: |
@@ -73,9 +118,24 @@ jobs:
 
   test-rust:
     needs: scope
-    runs-on: ubuntu-24.04
+    if: needs.scope.outputs.expect_rust == 'true'
+    runs-on: ${{ (vars.NODUS_CI_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON(vars.NODUS_CI_RUNNER) || 'ubuntu-24.04' }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Cache Cargo registry & Rust target artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target
+          key: rust-${{ runner.os }}-${{ hashFiles('rust/Cargo.toml', 'rust/Cargo.lock', 'rust/src/**') }}
+          restore-keys: |
+            rust-${{ runner.os }}-
       - name: Build & test native Rust CLI + slice ledger
         working-directory: rust
         run: |
@@ -84,17 +144,31 @@ jobs:
 
   lint-helm:
     needs: scope
-    runs-on: ubuntu-24.04
+    if: needs.scope.outputs.expect_helm == 'true'
+    runs-on: ${{ (vars.NODUS_CI_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON(vars.NODUS_CI_RUNNER) || 'ubuntu-24.04' }}
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Cache Helm & kubeconform binaries
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/open-vgpu-helm-tools
+          key: helm-tools-linux-amd64-v3.19.0-v0.8.0
       - name: Install Helm & kubeconform
         run: |
           set -euo pipefail
-          BIN_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/helm-tools.XXXXXX")"
+          BIN_DIR="$HOME/.cache/open-vgpu-helm-tools"
+          mkdir -p "$BIN_DIR"
           HELM_VERSION="v3.19.0"
           KUBECONFORM_VERSION="v0.8.0"
-          curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" | tar -xz -C "$BIN_DIR" --strip-components=1 linux-amd64/helm
-          curl -fsSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" | tar -xz -C "$BIN_DIR" kubeconform
+          if [ ! -x "$BIN_DIR/helm" ]; then
+            curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" | tar -xz -C "$BIN_DIR" --strip-components=1 linux-amd64/helm
+          fi
+          if [ ! -x "$BIN_DIR/kubeconform" ]; then
+            curl -fsSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" | tar -xz -C "$BIN_DIR" kubeconform
+          fi
           echo "$BIN_DIR" >> "$GITHUB_PATH"
           "$BIN_DIR/helm" version
           "$BIN_DIR/kubeconform" -v
@@ -124,12 +198,21 @@ jobs:
 
   test-web:
     needs: scope
-    runs-on: ubuntu-24.04
+    if: needs.scope.outputs.expect_web == 'true'
+    runs-on: ${{ (vars.NODUS_CI_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON(vars.NODUS_CI_RUNNER) || 'ubuntu-24.04' }}
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
+      - name: Cache npm packages for Wrangler dry-run
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-wrangler4-${{ runner.os }}
       - name: Run vgpu.nodus-compute.ai Edge Worker & SQLite DO tests
         run: node --test web/vgpu-site/tests/worker.test.mjs
       - name: Verify Cloudflare Worker Wrangler production bundle dry-run
@@ -140,22 +223,37 @@ jobs:
     name: ci-ok
     needs: [scope, test, test-k8s-go, test-rust, lint-helm, test-web]
     if: always()
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.NODUS_CI_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON(vars.NODUS_CI_RUNNER) || 'ubuntu-24.04' }}
+    timeout-minutes: 3
     steps:
-      - name: Require every CI job to succeed strictly
+      - name: Verify exact scope expectations fail-closed
         run: |
-          for pair in \
-            "scope:${{ needs.scope.result }}" \
-            "test:${{ needs.test.result }}" \
-            "test-k8s-go:${{ needs.test-k8s-go.result }}" \
-            "test-rust:${{ needs.test-rust.result }}" \
-            "lint-helm:${{ needs.lint-helm.result }}" \
-            "test-web:${{ needs.test-web.result }}"; do
-            name="${pair%%:*}"
-            res="${pair#*:}"
-            if [ "$res" != "success" ]; then
-              echo "$name failed ($res)" >&2
+          set -euo pipefail
+          if [ "${{ needs.scope.result }}" != "success" ]; then
+            echo "scope failed (${{ needs.scope.result }})" >&2
+            exit 1
+          fi
+          for triple in \
+            "test:${{ needs.test.result }}:${{ needs.scope.outputs.expect_test }}" \
+            "test-k8s-go:${{ needs.test-k8s-go.result }}:${{ needs.scope.outputs.expect_go }}" \
+            "test-rust:${{ needs.test-rust.result }}:${{ needs.scope.outputs.expect_rust }}" \
+            "lint-helm:${{ needs.lint-helm.result }}:${{ needs.scope.outputs.expect_helm }}" \
+            "test-web:${{ needs.test-web.result }}:${{ needs.scope.outputs.expect_web }}"
+          do
+            IFS=":" read -r job_name actual_result expected_flag <<< "$triple"
+            if [ "$expected_flag" = "true" ]; then
+              if [ "$actual_result" != "success" ]; then
+                echo "$job_name expected success, got '$actual_result'" >&2
+                exit 1
+              fi
+            elif [ "$expected_flag" = "false" ]; then
+              if [ "$actual_result" != "skipped" ]; then
+                echo "$job_name expected skipped, got '$actual_result'" >&2
+                exit 1
+              fi
+            else
+              echo "$job_name received invalid expectation flag '$expected_flag' (result '$actual_result')" >&2
               exit 1
             fi
           done
-          echo "All required CI checks passed."
+          echo "All required CI checks matched exact scope expectations."
