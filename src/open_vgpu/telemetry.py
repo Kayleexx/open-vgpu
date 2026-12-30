@@ -428,6 +428,8 @@ def maybe_send_telemetry_ping(
                 http_opener = opener if opener is not None else build_hardened_opener(allow_env_proxy=False)
                 with http_opener.open(req, timeout=1.2) as resp:
                     resp.read(1024)
+            except urllib.error.HTTPError as exc:
+                exc.close()
             except (OSError, urllib.error.URLError, TimeoutError, ValueError, Exception):
                 return
 
